@@ -442,6 +442,10 @@ body.rp-collapsed .rp-collapse{right:0;}
 #rp-tab-assets:checked~#rp-content-assets{display:flex;}
 /* Layer panel inside tab */
 #rp-content-layers .layer-panel{position:static!important;display:flex!important;width:100%!important;height:100%!important;max-height:none!important;flex:1!important;box-shadow:none!important;border-radius:0!important;border:none!important;z-index:auto!important;overflow:hidden!important;}
+/* 2026-11-16 修：選取物件＋有底圖時，下面「底圖描邊」「屬性」兩塊把圖層列表擠到高度 0，看起來像圖層不見了。
+   圖層列表至少留 180px；底圖描邊那塊空間不夠時自己捲動 */
+#rp-content-layers{min-height:180px!important;}
+.right-panel>.rp-fixed-bottom{flex:0 1 auto!important;min-height:0!important;overflow-y:auto!important;}
 /* ══ Accordion (素材庫) ══ */
 .acc-scroll{flex:1;overflow-y:auto;padding:4px 2px;}
 .acc-scroll::-webkit-scrollbar{width:4px;}
@@ -2586,20 +2590,29 @@ function pasteClipboard() {
       evented: true,
       selectable: true
     });
-    if (cloned.type === 'activeSelection') {
-      // 多選貼上
-      cloned.canvas = canvas;
-      cloned.forEachObject(obj => canvas.add(obj));
-      cloned.setCoords();
-    } else {
-      canvas.add(cloned);
+    // 2026-12-07 安緹第四輪修：貼上逐一 canvas.add 時 cloned 尚未設為作用中選取框，
+    // 原本每加一個物件都觸發 object:added→saveHistory()，把群組內相對座標（如 y=-78.5）與未對齊的 cutOrig 存進歷史；
+    // 改為全部加入並 setActiveObject(cloned) 後，才統一存 1 筆完整的貼上復原點。
+    const prevSup = suppressHist;
+    suppressHist = true;
+    try {
+      if (cloned.type === 'activeSelection') {
+        // 多選貼上
+        cloned.canvas = canvas;
+        cloned.forEachObject(obj => canvas.add(obj));
+        cloned.setCoords();
+      } else {
+        canvas.add(cloned);
+      }
+      // 下次再貼會再偏移20px
+      clipboard.set({
+        left: (clipboard.left || 0) + 20,
+        top: (clipboard.top || 0) + 20
+      });
+      canvas.setActiveObject(cloned);
+    } finally {
+      suppressHist = prevSup;
     }
-    // 下次再貼會再偏移20px
-    clipboard.set({
-      left: (clipboard.left || 0) + 20,
-      top: (clipboard.top || 0) + 20
-    });
-    canvas.setActiveObject(cloned);
     canvas.requestRenderAll();
     saveHistory();
   });
@@ -3375,7 +3388,7 @@ if (typeof module !== 'undefined') module.exports = GejuGeo;
   /* ── 讓自訂欄位跟著存檔／復原一起走 ── */
   const origToObject = fabric.Object.prototype.toObject;
   fabric.Object.prototype.toObject = function (props) {
-    const o = origToObject.call(this, (props || []).concat(['roomId', 'roomPx2', 'roomFor', 'roomSeedX', 'roomSeedY', 'roomBroken', 'assetKey', 'wallStyle', 'floorId', 'roomMat', 'roomBase', 'ltype', 'knownLen', 'roomKind', 'dimA', 'dimB', 'dimOff', 'cutBy', 'cutSeq', 'cutOrig', 'doorId', 'cutWall', 'roomUse', 'isLegend', 'legendSig', 'bgKey', 'knownSrc', 'roomNo']));
+    const o = origToObject.call(this, (props || []).concat(['roomId', 'roomPx2', 'roomFor', 'roomSeedX', 'roomSeedY', 'roomBroken', 'assetKey', 'wallStyle', 'floorId', 'roomMat', 'roomBase', 'ltype', 'knownLen', 'roomKind', 'dimA', 'dimB', 'dimOff', 'cutBy', 'cutSeq', 'cutOrig', 'cutAt', 'doorId', 'cutWall', 'roomUse', 'isLegend', 'legendSig', 'bgKey', 'knownSrc', 'roomNo']));
     if (this.roomMat && this.roomBase) o.fill = this.roomBase;      // 圖案填色不直接序列化（太大），存底色＋材質代號
     return o;
   };
@@ -3503,23 +3516,27 @@ if (typeof module !== 'undefined') module.exports = GejuGeo;
         for (let i = 0; i + 1 < tp.length; i++) segs.push([tp[i].x, tp[i].y, tp[i + 1].x, tp[i + 1].y]);
       }
     });
-    // 門洞：被門切開的牆（同一次切開的兩段），在缺口上補一條「邊界線」——門洞不是房間的出口，所以不論門多寬，房間都不會從門口漏出去
-    const cutGroups = {};
-    canvas.getObjects().forEach(o => { if (o.type === 'line' && o.cutBy && !o._isHandle) (cutGroups[o.cutBy] = cutGroups[o.cutBy] || []).push(o); });
-    Object.keys(cutGroups).forEach(id => {
-      const g = cutGroups[id]; if (g.length !== 2) return;
-      const A = getAbsEndpoints(g[0]), B = getAbsEndpoints(g[1]); let best = null;
-      [A.p1, A.p2].forEach(p => [B.p1, B.p2].forEach(q => { const d = Math.hypot(p.x - q.x, p.y - q.y); if (!best || d < best.d) best = { d, p, q }; }));
-      if (best && best.d > 1) segs.push([best.p.x, best.p.y, best.q.x, best.q.y]);
-    });
-    // 門靠在牆的一端（只剩一段）：從那段的斷口補到原本牆的端點
-    Object.keys(cutGroups).forEach(id => {
-      const g = cutGroups[id], o = g[0].cutOrig; if (g.length !== 1 || !o || !o.pA || !o.pB) return;
-      const E = getAbsEndpoints(g[0]), dd = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
-      const far = Math.min(dd(o.pA, E.p1), dd(o.pA, E.p2)) > Math.min(dd(o.pB, E.p1), dd(o.pB, E.p2)) ? o.pA : o.pB;   // 沒被這段蓋到的原端點
-      const near = dd(E.p1, far) < dd(E.p2, far) ? E.p1 : E.p2;
-      if (dd(near, far) > 1) segs.push([near.x, near.y, far.x, far.y]);
-    });
+    // 門洞：被門切開的牆（同一次切開的兩段、靠牆端的一段、或同一道牆上多扇門），與接回用同一套「同編號＋同原牆」分組補上邊界線
+    const G11 = window.__geju11, cutLines = canvas.getObjects().filter(o => o.type === 'line' && o.cutBy && !o._isHandle);
+    if (G11 && G11.doorGaps) {
+      G11.doorGaps(cutLines).forEach(g => segs.push([g[0].x, g[0].y, g[1].x, g[1].y]));
+    } else {
+      const cutGroups = {}, ck = o => (G11 && G11.cutKey) ? G11.cutKey(o) : o.cutBy;
+      cutLines.forEach(o => { const k = ck(o); if (k) (cutGroups[k] = cutGroups[k] || []).push(o); });
+      Object.keys(cutGroups).forEach(id => {
+        const g = cutGroups[id]; if (g.length !== 2) return;
+        const A = getAbsEndpoints(g[0]), B = getAbsEndpoints(g[1]); let best = null;
+        [A.p1, A.p2].forEach(p => [B.p1, B.p2].forEach(q => { const d = Math.hypot(p.x - q.x, p.y - q.y); if (!best || d < best.d) best = { d, p, q }; }));
+        if (best && best.d > 1) segs.push([best.p.x, best.p.y, best.q.x, best.q.y]);
+      });
+      Object.keys(cutGroups).forEach(id => {
+        const g = cutGroups[id], o = g[0].cutOrig; if (g.length !== 1 || !o || !o.pA || !o.pB) return;
+        const E = getAbsEndpoints(g[0]), dd = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+        const far = Math.min(dd(o.pA, E.p1), dd(o.pA, E.p2)) > Math.min(dd(o.pB, E.p1), dd(o.pB, E.p2)) ? o.pA : o.pB;
+        const near = dd(E.p1, far) < dd(E.p2, far) ? E.p1 : E.p2;
+        if (dd(near, far) > 1) segs.push([near.x, near.y, far.x, far.y]);
+      });
+    }
     return segs;
   }
   function pointInPoly(p, pts) {
@@ -6078,6 +6095,111 @@ window.__setShowAreas = function (v) {
         G.addRoomAt({ x: 550, y: 200 }); await sleep(200); const rD = G.roomPolys()[0]; const nameD = first(rD);
         rec('改名後新增房間：預設名稱不重複（客廳→新房間叫「房間2」，不是又冒出「房間1」）', nameB === '房間2' && nameC === '房間3' && nameD === '房間3', '新房間依序叫 ' + nameB + '／' + nameC + '／刪掉再量後 ' + nameD);
       } catch (e) { rec('房名編號不重複', false, e.message); }
+      // ── 2026-11-16 門自動開挖第二輪回歸（整間複製貼上、旋轉 90°、水平鏡像） ──
+      try {
+        const bakClip = clipboard;
+        try {
+          clr(); G.setPxPerM(100);
+          [L(350, 100, 550, 100), L(550, 100, 550, 260), L(550, 260, 350, 260), L(350, 260, 350, 100)].forEach(l => canvas.add(l)); saveHistory(); await sleep(80);
+          addObj('door-slide'); await sleep(90); const d0 = canvas.getActiveObject();
+          d0.set('scaleX', 40 / d0.width); d0.rotate(0); d0.setPositionByOrigin(new fabric.Point(450, 100), 'center', 'center'); d0.setCoords();
+          saveHistory(); await sleep(80);
+          selectAll(); copySelected(); await sleep(80); pasteClipboard(); await sleep(100);
+          const sel = canvas.getActiveObject();
+          sel.set({ top: (sel.top || 0) + 180 }); sel.setCoords(); canvas.fire('object:modified', { target: sel });
+          canvas.discardActiveObject(); await sleep(120);
+          const cutSegs = canvas.getObjects().filter(o => o.type === 'line' && !o._isHandle && o.cutBy);
+          const ids = new Set(cutSegs.map(o => o.cutBy));
+          const copySegs = cutSegs.filter(o => G.absEnds(o).p1.y > 200);
+          const origOnCopy = copySegs.length === 2 && copySegs.every(o => o.cutOrig && Math.abs(o.cutOrig.pA.y - G.absEnds(o).p1.y) < 1.5);
+          const lintels = (window.__geju12 && window.__geju12.scene) ? window.__geju12.scene({ h: 2.8, t: 0.12 }).pieces.filter(p => p.lintel).length : 2;
+          const copyDoor = canvas.getObjects().find(o => o.type === 'group' && o.getCenterPoint().y > 200);
+          if (copyDoor) canvas.remove(copyDoor);
+          saveHistory(); await sleep(80);
+          const allLs = canvas.getObjects().filter(o => o.type === 'line' && !o._isHandle);
+          const noDiag = allLs.every(o => { const e = G.absEnds(o); return Math.abs(e.p1.x - e.p2.x) < 1.5 || Math.abs(e.p1.y - e.p2.y) < 1.5; });
+          rec('整間複製貼上＋拖開＋解除選取：切牆編號拆開、複本 cutOrig 落在複本上、刪門不拉斜線', cutSegs.length === 4 && ids.size === 2 && origOnCopy && lintels === 2 && noDiag, '切段 ' + cutSegs.length + '、編號 ' + ids.size + ' 組、門楣 ' + lintels);
+        } finally { clipboard = bakClip; }
+      } catch (e) { rec('整間複製貼上切牆獨立', false, e.message); }
+      try {
+        clr(); G.setPxPerM(100);
+        canvas.add(L(100, 100, 300, 100)); saveHistory(); await sleep(60);
+        addObj('door-slide'); await sleep(90); const dr90 = canvas.getActiveObject();
+        dr90.set('scaleX', 40 / dr90.width); dr90.rotate(0); dr90.setPositionByOrigin(new fabric.Point(105, 100), 'center', 'center'); dr90.setCoords();
+        saveHistory(); await sleep(80);
+        selectAll(); const sel90 = canvas.getActiveObject();
+        sel90.set('angle', 90); sel90.setCoords(); canvas.discardActiveObject(); await sleep(120);
+        const lsBefore = canvas.getObjects().filter(o => o.type === 'line' && !o._isHandle);
+        const vertBefore = lsBefore.length === 1 && Math.abs(G.absEnds(lsBefore[0]).p1.x - G.absEnds(lsBefore[0]).p2.x) < 1.5;
+        canvas.remove(dr90); saveHistory(); await sleep(80);
+        const lsAfter = canvas.getObjects().filter(o => o.type === 'line' && !o._isHandle);
+        const eA = lsAfter.length === 1 ? G.absEnds(lsAfter[0]) : null;
+        const lenA = eA ? Math.hypot(eA.p2.x - eA.p1.x, eA.p2.y - eA.p1.y) : -1;
+        rec('靠牆端的門：整組旋轉 90° 不冒斜線，刪門還原原長 200', vertBefore && !!eA && Math.abs(eA.p1.x - eA.p2.x) < 1.5 && Math.abs(lenA - 200) < 1.5, '刪門後長 ' + Math.round(lenA));
+      } catch (e) { rec('靠牆端門旋轉 90°', false, e.message); }
+      try {
+        clr(); G.setPxPerM(100);
+        canvas.add(L(100, 100, 300, 100)); saveHistory(); await sleep(60);
+        addObj('door-slide'); await sleep(90); const drFlip = canvas.getActiveObject();
+        drFlip.set('scaleX', 40 / drFlip.width); drFlip.rotate(0); drFlip.setPositionByOrigin(new fabric.Point(105, 100), 'center', 'center'); drFlip.setCoords();
+        saveHistory(); await sleep(80);
+        selectAll(); const selF = canvas.getActiveObject();
+        selF.set('flipX', true); selF.setCoords(); canvas.discardActiveObject(); await sleep(120);
+        canvas.remove(drFlip); saveHistory(); await sleep(80);
+        const lsF = canvas.getObjects().filter(o => o.type === 'line' && !o._isHandle);
+        const eF = lsF.length === 1 ? G.absEnds(lsF[0]) : null;
+        const lenF = eF ? Math.hypot(eF.p2.x - eF.p1.x, eF.p2.y - eF.p1.y) : -1;
+        rec('靠牆端的門：整組水平鏡像（flipX）後刪門，牆長恰等於原長 200（不多 15px）', !!eF && Math.abs(eF.p1.y - 100) < 1.5 && Math.abs(eF.p2.y - 100) < 1.5 && Math.abs(lenF - 200) < 1.5, '刪門後長 ' + Math.round(lenF));
+      } catch (e) { rec('靠牆端門水平鏡像', false, e.message); }
+      // ── 2026-12-07 第四輪回歸：複製貼上→拖開→點空白→連續復原退回貼上／貼上前→連續重做回來 ──
+      try {
+        const bakClip4 = clipboard;
+        try {
+          clr(); G.setPxPerM(100);
+          [L(350, 100, 550, 100), L(550, 100, 550, 260), L(550, 260, 350, 260), L(350, 260, 350, 100)].forEach(l => canvas.add(l)); saveHistory(); await sleep(80);
+          addObj('door-slide'); await sleep(90); const d4 = canvas.getActiveObject();
+          d4.set('scaleX', 40 / d4.width); d4.rotate(0); d4.setPositionByOrigin(new fabric.Point(450, 100), 'center', 'center'); d4.setCoords();
+          saveHistory(); await sleep(80);
+          const snapState = () => {
+            const cutSegs = canvas.getObjects().filter(o => o.type === 'line' && !o._isHandle && o.cutBy);
+            const ids = new Set(cutSegs.map(o => o.cutBy));
+            const copySegs = cutSegs.filter(o => { const e = G.absEnds(o); return !(Math.abs(e.p1.y - 100) < 2 && Math.abs(e.p2.y - 100) < 2); });
+            const ys = copySegs.map(o => +((G.absEnds(o).p1.y + G.absEnds(o).p2.y) / 2).toFixed(2));
+            const origYs = copySegs.map(o => o.cutOrig && o.cutOrig.pA ? +o.cutOrig.pA.y.toFixed(2) : null);
+            const origXMin = copySegs.length ? Math.min(...copySegs.map(o => o.cutOrig && o.cutOrig.pA ? Math.min(o.cutOrig.pA.x, o.cutOrig.pB.x) : 9999)) : null;
+            const origXMax = copySegs.length ? Math.max(...copySegs.map(o => o.cutOrig && o.cutOrig.pA ? Math.max(o.cutOrig.pA.x, o.cutOrig.pB.x) : -9999)) : null;
+            const nGaps = (window.__geju11 && window.__geju11.doorGaps) ? window.__geju11.doorGaps().length : -1;
+            const aligned = copySegs.length === 2 && copySegs.every(o => {
+              const e = G.absEnds(o), c = o.cutOrig;
+              return c && c.pA && c.pB && Math.abs(e.p1.y - e.p2.y) < 1.5 && Math.abs(c.pA.y - e.p1.y) < 1.5 && Math.abs(c.pB.y - e.p1.y) < 1.5 &&
+                Math.abs(Math.min(c.pA.x, c.pB.x) - 370) < 1.5 && Math.abs(Math.max(c.pA.x, c.pB.x) - 570) < 1.5;
+            });
+            return { nObj: canvas.getObjects().length, nCut: cutSegs.length, nGrp: ids.size, nGaps, copyN: copySegs.length, y: ys[0] ?? null, origY: origYs[0] ?? null, origXMin, origXMax, aligned };
+          };
+          const okCopyAt = (st, expY) => st.nCut === 4 && st.nGrp === 2 && st.nGaps === 2 && st.copyN === 2 && st.aligned && Math.abs(st.y - expY) < 1.5;
+          const s0 = snapState();
+          selectAll(); copySelected(); await sleep(80);
+          let pasteSaves = 0; const svB4 = histMgr.save; histMgr.save = function (j) { pasteSaves++; return svB4.call(this, j); };   // 計貼上期間實際存了幾次歷史（歷史滿 100 筆時 undoStack.length 不會增加）
+          try { pasteClipboard(); await sleep(100); } finally { histMgr.save = svB4; }
+          const sPaste = snapState();
+          const sel4 = canvas.getActiveObject();
+          sel4.set({ top: (sel4.top || 0) + 143 }); sel4.setCoords(); canvas.fire('object:modified', { target: sel4 });
+          canvas.discardActiveObject(); await sleep(120);
+          const sDrag = snapState();
+          undo(); await sleep(350); const u1 = snapState();
+          redo(); await sleep(350); const r1 = snapState();
+          undo(); await sleep(350); const u2a = snapState();
+          undo(); await sleep(350); const u2b = snapState();
+          redo(); await sleep(350); const r2a = snapState();
+          redo(); await sleep(350); const r2b = snapState();
+          const pasteAdded1 = pasteSaves === 1;
+          const okBefore = u2b.nCut === 2 && u2b.nGrp === 1 && u2b.nGaps === 1 && u2b.copyN === 0 && u2b.nObj === s0.nObj;
+          const ok4 = pasteAdded1 && okCopyAt(sPaste, 120) && okCopyAt(sDrag, 263) && okCopyAt(u1, 120) && okCopyAt(r1, 263) && okCopyAt(u2a, 120) && okBefore && okCopyAt(r2a, 120) && okCopyAt(r2b, 263);
+          const fmt = (lbl, st) => lbl + '(y=' + st.y + ',orig=' + (st.origXMin == null ? '-' : Math.round(st.origXMin) + '..' + Math.round(st.origXMax) + '@' + st.origY) + ',組=' + st.nGrp + ')';
+          rec('整間複製貼上→拖開→點空白→連續復原退回貼上／貼上前→連續重做回來：座標、切牆端點與門洞分組全程一致', ok4,
+            '貼上+' + pasteSaves + '步｜' + [fmt('貼上', sPaste), fmt('拖開', sDrag), fmt('Z1', u1), fmt('Y1', r1), fmt('Z1b', u2a), fmt('Z2', u2b), fmt('Y1b', r2a), fmt('Y2', r2b)].join(' → '));
+        } finally { clipboard = bakClip4; }
+      } catch (e) { rec('連續復原退回貼上', false, e.message); }
     } catch (e) { rec('檢查過程發生錯誤', false, e.message); }
     // 還原
     try {
@@ -7019,7 +7141,8 @@ window.__setShowAreas = function (v) {
   const DOORKEYS = ['door', 'door-slide'], ALLKEYS = ['door', 'door-slide', 'window'];
   const keyOfObj = o => (window.__geju2 && window.__geju2.keyOf) ? window.__geju2.keyOf(o) : null;
   const uid = () => 'd' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36);
-  let SEQ = 0, lastSig = null;
+  let SEQ = 0, lastSig = null, pendingSel = false;
+  let selEntry = null, finishingSel = false;   // 2026-12-02 安緹第三輪：選取中存下的那一筆復原點、以及「現在是放開選取後的補切」
 
   function cutOn(o) { if (o.cutWall === true) return true; if (o.cutWall === false) return false; return DOORKEYS.indexOf(keyOfObj(o)) >= 0; }
   window.__doorCutOn = cutOn;
@@ -7032,9 +7155,206 @@ window.__setShowAreas = function (v) {
     return l;
   }
 
+  // ── 2026-11-16 修：牆被搬走、複製、旋轉、鏡像後，接回時連成斜線／交叉線／多一截 ──
+  // 原因：切開時記下的「原牆兩端」（cutOrig）是絕對座標，牆被變換或複製貼上後沒有跟著動，
+  // 複製出來的牆段又跟原本的牆共用同一個編號 → 接回時把不同位置的牆段合成一條（取最遠兩點）。
+  // 做法：①每次同步後記下牆段當下位置（cutAt）；下次發現整段被平移／旋轉／鏡像了，cutOrig（含巢狀 parent）用同一個仿射對應跟著換算
+  //       ②同一編號底下、原牆位置不同的牆段（及 parent 鏈），拆成各自的編號 ③接回與下游分組一致使用「同編號＋同原牆」
+  const SEP = '\u0001';
+  function origSig(o) {
+    if (!o || !o.pA || !o.pB) return '';
+    const ax = Math.round(o.pA.x), ay = Math.round(o.pA.y), bx = Math.round(o.pB.x), by = Math.round(o.pB.y);
+    return (ax < bx || (ax === bx && ay <= by)) ? [ax, ay, bx, by].join(',') : [bx, by, ax, ay].join(',');
+  }
+  function mapOnLine(a1, a2, b1, b2) {       // 舊牆段 a1→a2 變到 b1→b2：回傳點的對應函式（直線上的點在任意平移／旋轉／鏡像／縮放下皆精確對應）
+    const ax = a2.x - a1.x, ay = a2.y - a1.y, L2 = ax * ax + ay * ay, bx = b2.x - b1.x, by = b2.y - b1.y;
+    if (!L2) return p => ({ x: p.x, y: p.y });
+    return p => {
+      const t = ((p.x - a1.x) * ax + (p.y - a1.y) * ay) / L2, s = ((p.x - a1.x) * -ay + (p.y - a1.y) * ax) / L2;
+      return { x: b1.x + t * bx - s * by, y: b1.y + t * by + s * bx };
+    };
+  }
+  function mapOrig(o, M) {                   // 原牆兩端（含每一層 parent）用同一個對應函式換算；一律產生新物件，不改到共用的舊物件
+    if (!o) return o;
+    const n = Object.assign({}, o);
+    if (o.pA) n.pA = M(o.pA);
+    if (o.pB) n.pB = M(o.pB);
+    if (o.parent) n.parent = Object.assign({}, o.parent, { cutOrig: mapOrig(o.parent.cutOrig, M) });
+    return n;
+  }
+  /** 其他批次自己改了牆的座標（例如直向伸縮、軸線法）：用同一個點對應函式改 cutOrig（含巢狀）與 cutAt，下次同步才不會再換算一次 */
+  function remapCut(l, M) {
+    if (l.cutOrig) l.cutOrig = mapOrig(l.cutOrig, M);
+    if (Array.isArray(l.cutAt) && l.cutAt.length === 4) { const a = M({ x: l.cutAt[0], y: l.cutAt[1] }), b = M({ x: l.cutAt[2], y: l.cutAt[3] }); l.cutAt = [a.x, a.y, b.x, b.y]; }
+  }
+  function unifyCloseOrigs() {               // 同一編號的兩段各自換算後，浮點誤差可能在 .5 邊界差 1px：誤差 ≤1.5px 的對齊同一組座標，避免被誤拆
+    const dd = (p, q) => Math.hypot(p.x - q.x, p.y - q.y), canon = {};
+    const snap = (id, o) => {
+      if (!id || !o || !o.pA || !o.pB) return o;
+      const list = canon[id] = canon[id] || [];
+      let hit = null;
+      for (let i = 0; i < list.length; i++) {
+        const c = list[i];
+        if ((dd(o.pA, c.pA) < 1.5 && dd(o.pB, c.pB) < 1.5) || (dd(o.pA, c.pB) < 1.5 && dd(o.pB, c.pA) < 1.5)) { hit = c; break; }
+      }
+      const nextP = o.parent ? Object.assign({}, o.parent, { cutOrig: snap(o.parent.cutBy, o.parent.cutOrig) }) : undefined;
+      if (!hit) { list.push({ pA: o.pA, pB: o.pB }); return nextP ? Object.assign({}, o, { parent: nextP }) : o; }
+      const same = dd(o.pA, hit.pA) <= dd(o.pA, hit.pB);
+      const n = Object.assign({}, o, { pA: same ? hit.pA : hit.pB, pB: same ? hit.pB : hit.pA });
+      if (nextP) n.parent = nextP;
+      return n;
+    };
+    lines().forEach(l => { if (l.cutBy && l.cutOrig) l.cutOrig = snap(l.cutBy, l.cutOrig); });
+  }
+  function rebaseMoved() {
+    const dd = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+    lines().forEach(l => {
+      if (!l.cutBy || !l.cutOrig || !Array.isArray(l.cutAt) || l.cutAt.length !== 4) return;
+      const e = G.absEnds(l), a1 = { x: l.cutAt[0], y: l.cutAt[1] }, a2 = { x: l.cutAt[2], y: l.cutAt[3] };
+      const m1 = dd(e.p1, a1), m2 = dd(e.p2, a2);
+      if (m1 < 0.5 && m2 < 0.5) return;                                             // 沒動（注意：兩端對調可能是繞本段中點鏡像／轉 180°，不可略過）
+      const La = dd(a1, a2), Lb = dd(e.p1, e.p2); if (La < 1 || Lb < 1) return;
+      const rigid = Math.abs(La - Lb) < 0.5;                                        // 平移／旋轉／鏡像：長度不變
+      if (!rigid && (m1 < 0.5 || m2 < 0.5)) return;                                 // 只拉了一端（改牆長）：不是整組變換，照舊不動
+      l.cutOrig = mapOrig(l.cutOrig, mapOnLine(a1, a2, e.p1, e.p2));
+    });
+    unifyCloseOrigs();
+  }
+  // ── 2026-11-16 安緹修（工作單 4）：舊專案檔沒有 cutAt，不知道牆段之後有沒有被搬過 ──
+  // 原牆兩端跟現在的牆段對不上（不共線、不在原牆範圍內、或兩端都沒接在原牆端點上）時，拿它接回會接到遠處（例：x=405–580 被接成 100–580）。
+  // 做法：這種牆段拿掉切牆資料，變回一般牆、保持現在的樣子（不猜、不拉長）；只有上一層（parent）對不上時，只拿掉那一層。
+  function collinOn(e, o, tol) {
+    if (!o || !o.pA || !o.pB) return true;
+    const ux = o.pB.x - o.pA.x, uy = o.pB.y - o.pA.y, L = Math.hypot(ux, uy); if (L < 1) return false;
+    return [e.p1, e.p2].every(p => Math.abs((p.x - o.pA.x) * uy - (p.y - o.pA.y) * ux) / L <= tol);
+  }
+  function fitsOn(e, o) {
+    if (!o || !o.pA || !o.pB) return true;                                          // 沒有原牆座標：沒得比，照舊
+    const ux = o.pB.x - o.pA.x, uy = o.pB.y - o.pA.y, L = Math.hypot(ux, uy); if (L < 1) return false;
+    const tol = 2, dd = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+    const inSpan = [e.p1, e.p2].every(p => {
+      const s = ((p.x - o.pA.x) * ux + (p.y - o.pA.y) * uy) / L, dn = Math.abs((p.x - o.pA.x) * uy - (p.y - o.pA.y) * ux) / L;
+      return dn <= tol && s >= -tol && s <= L + tol;
+    });
+    if (!inSpan) return false;
+    return Math.min(dd(e.p1, o.pA), dd(e.p2, o.pA), dd(e.p1, o.pB), dd(e.p2, o.pB)) <= tol;   // 切出的牆段至少有一端必為該層原牆端點
+  }
+  function pruneParents(o) {                 // 回傳去掉「對不上的那一層及更上層」後的 cutOrig（新物件）
+    if (!o || !o.parent) return o;
+    const seg = (o.pA && o.pB) ? { p1: o.pA, p2: o.pB } : null;
+    if (seg && !fitsOn(seg, o.parent.cutOrig)) { const n = Object.assign({}, o); delete n.parent; return n; }
+    const pc = pruneParents(o.parent.cutOrig);
+    return pc === o.parent.cutOrig ? o : Object.assign({}, o, { parent: Object.assign({}, o.parent, { cutOrig: pc }) });
+  }
+  function dropStaleLegacy() {
+    const leg = lines().filter(l => l.cutBy && !Array.isArray(l.cutAt));            // 有 cutAt 的交給 rebaseMoved
+    if (!leg.length) return;
+    const dropGroup = {};
+    leg.forEach(l => {
+      const e = G.absEnds(l);
+      if (!fitsOn(e, l.cutOrig)) {
+        if (collinOn(e, l.cutOrig, 2)) dropGroup[l.cutBy + SEP + origSig(l.cutOrig)] = 1;   // 共線但端點超出／偏移：同組另一段也別單獨接回原牆，免得蓋過去
+        l.__dropLegacy = true;
+      }
+    });
+    leg.forEach(l => {
+      const e = G.absEnds(l), k = l.cutBy + SEP + origSig(l.cutOrig);
+      if (l.__dropLegacy || (dropGroup[k] && collinOn(e, l.cutOrig, 2))) {
+        delete l.__dropLegacy;
+        try { console.warn('[door-cut] 舊檔牆段與原牆端點對不上，保留現有牆段、不自動接回', l.cutBy); } catch (x) {}
+        delete l.cutBy; delete l.cutSeq; delete l.cutOrig; return;
+      }
+      l.cutOrig = pruneParents(l.cutOrig);
+    });
+  }
+  function splitShared() {
+    // 2026-11-16 安緹修（工作單 5）：拆編號時，別的牆段 cutOrig.parent.cutBy 若指到被拆走的那一組，也要一起改成新編號，
+    // 否則接回後「還給上一層」會掛到別房同編號的那一組。編號→原牆要在「牆段本身」與「每一層 parent」都一對一。
+    const byId = {};
+    const note = (id, o) => { const m = byId[id] = byId[id] || {}; m[origSig(o)] = 1; };
+    lines().forEach(l => { if (l.cutBy) note(l.cutBy, l.cutOrig); });
+    lines().forEach(l => { let o = l.cutOrig; while (o && o.parent) { if (o.parent.cutBy) note(o.parent.cutBy, o.parent.cutOrig); o = o.parent.cutOrig; } });
+    const ren = {}; let any = false;
+    Object.keys(byId).forEach(id => { Object.keys(byId[id]).slice(1).forEach(k => { ren[id + SEP + k] = uid(); any = true; }); });
+    if (!any) return;
+    const fixChain = o => {
+      if (!o || !o.parent) return o;
+      const p = o.parent, nid = ren[p.cutBy + SEP + origSig(p.cutOrig)], pc = fixChain(p.cutOrig);
+      if (!nid && pc === p.cutOrig) return o;
+      return Object.assign({}, o, { parent: Object.assign({}, p, { cutBy: nid || p.cutBy, cutOrig: pc }) });
+    };
+    lines().forEach(l => { if (!l.cutBy) return; const nid = ren[l.cutBy + SEP + origSig(l.cutOrig)]; if (nid) l.cutBy = nid; l.cutOrig = fixChain(l.cutOrig); });
+  }
+  /** 與接回同一套分組：同編號＋同原牆（給房間偵測、2.5D 門楣、主牆群用） */
+  const cutKey = l => (l && l.cutBy) ? l.cutBy + SEP + origSig(l.cutOrig) : '';
+  const parentKey = p => (p && p.cutBy) ? p.cutBy + SEP + origSig(p.cutOrig) : '';
+  /** 依與 restoreAll 相同的「同編號＋同原牆、由子層往父層」順序，算出所有門洞缺口兩端點（不改畫布；單門、靠端門、同牆多門皆一致） */
+  function doorGaps(list) {
+    const dd = (p, q) => Math.hypot(p.x - q.x, p.y - q.y), gaps = [];
+    const vs = (list || lines()).filter(l => l && l.cutBy).map(l => {
+      const e = G.absEnds(l), legacyOk = Array.isArray(l.cutAt) || fitsOn(e, l.cutOrig);
+      if (!legacyOk) return null;
+      return { p1: e.p1, p2: e.p2, cutBy: l.cutBy, cutSeq: l.cutSeq || 0, cutOrig: Array.isArray(l.cutAt) ? l.cutOrig : pruneParents(l.cutOrig) };
+    }).filter(Boolean);
+    for (let round = 0; round < 200 && vs.length; round++) {
+      const groups = {}, seqs = {}, inPar = {};
+      vs.forEach(v => {
+        const k = v.cutBy + SEP + origSig(v.cutOrig);
+        (groups[k] = groups[k] || []).push(v);
+        seqs[k] = Math.max(seqs[k] || 0, v.cutSeq || 0);
+        let o = v.cutOrig;
+        while (o && o.parent) { if (o.parent.cutBy) inPar[o.parent.cutBy + SEP + origSig(o.parent.cutOrig)] = 1; o = o.parent.cutOrig; }
+      });
+      const allK = Object.keys(groups); if (!allK.length) break;
+      let runK = allK.filter(k => !inPar[k]);
+      if (!runK.length) runK = [allK.sort((a, b) => seqs[b] - seqs[a])[0]];
+      else runK.sort((a, b) => seqs[b] - seqs[a]);
+      runK.forEach(k => {
+        const g = groups[k]; if (!g || !g.length) return;
+        g.forEach(v => { const idx = vs.indexOf(v); if (idx >= 0) vs.splice(idx, 1); });
+        const orig = g[0].cutOrig, pts = [];
+        g.forEach(v => pts.push(v.p1, v.p2));
+        if (g.length === 2) {
+          let best = null;
+          [g[0].p1, g[0].p2].forEach(p => [g[1].p1, g[1].p2].forEach(q => { const d = dd(p, q); if (!best || d < best.d) best = { d, p, q }; }));
+          if (best && best.d > 1) gaps.push([best.p, best.q]);
+        } else if (g.length === 1 && orig && orig.pA && orig.pB) {
+          const E = g[0], far = Math.min(dd(orig.pA, E.p1), dd(orig.pA, E.p2)) > Math.min(dd(orig.pB, E.p1), dd(orig.pB, E.p2)) ? orig.pA : orig.pB;
+          const near = dd(E.p1, far) < dd(E.p2, far) ? E.p1 : E.p2;
+          if (dd(near, far) > 1) gaps.push([near, far]);
+          pts.push(far);
+        }
+        if (orig && orig.parent && orig.parent.cutBy && pts.length >= 2) {
+          let a = pts[0], b = pts[1], bd = -1;
+          for (let i = 0; i < pts.length; i++) for (let j = i + 1; j < pts.length; j++) { const d = dd(pts[i], pts[j]); if (d > bd) { bd = d; a = pts[i]; b = pts[j]; } }
+          vs.push({ p1: a, p2: b, cutBy: orig.parent.cutBy, cutSeq: orig.parent.cutSeq || 0, cutOrig: orig.parent.cutOrig });
+        }
+      });
+    }
+    return gaps;
+  }
+  // 2026-11-16 修：門窗被牆蓋住。接回／切開牆時，新的牆段會加在最上層，把門窗壓在下面；
+  // 之後新畫的牆也一樣。所以每次同步後，把門窗移到「最上面那道牆」的上方（只往上移，不動其他物件的相對順序）。
+  function liftOpenings() {
+    const isWall = o => o.type === 'line' && !o._isHandle && !o.group;
+    doors().forEach(d => {
+      if (d.group) return;
+      const objs = canvas.getObjects();
+      let top = -1; objs.forEach((o, i) => { if (isWall(o)) top = i; });
+      const i = objs.indexOf(d);
+      if (top > i) canvas.moveTo(d, top);
+    });
+  }
+  function stampAll() {
+    lines().forEach(l => {
+      if (l.cutBy) { const e = G.absEnds(l); l.cutAt = [e.p1.x, e.p1.y, e.p2.x, e.p2.y]; }
+      else if (l.cutAt) delete l.cutAt;
+    });
+  }
+
   /** 把「某一次切開」接回去：兩段（或一段）合成原本那道牆（端點取兩段最遠的兩點，所以期間若有人改過牆端點也不會被還原掉） */
-  function restoreGroup(id) {
-    const segs = lines().filter(l => l.cutBy === id); if (!segs.length) return;
+  function restoreGroup(id, sk) {
+    const segs = lines().filter(l => l.cutBy === id && (sk === undefined || origSig(l.cutOrig) === sk)); if (!segs.length) return;
     const orig = segs[0].cutOrig || propsOf(segs[0]);
     const pts = []; segs.forEach(l => { const e = G.absEnds(l); pts.push(e.p1, e.p2); });
     // 門靠在牆端、只剩一段時：要把被挖掉的那一頭（原牆端點）也算進來，不然門移走後牆會變短
@@ -7051,18 +7371,45 @@ window.__setShowAreas = function (v) {
     return m;
   }
   function restoreAll() {
-    const ids = {}; lines().forEach(l => { if (l.cutBy) ids[l.cutBy] = Math.max(ids[l.cutBy] || 0, l.cutSeq || 0); });
-    Object.keys(ids).sort((x, y) => ids[y] - ids[x]).forEach(restoreGroup);          // 後切的先接回去
+    // 2026-11-16 安緹修：原本只跑一輪。接回後「還給上一層」的那段（restoreGroup 裡 orig.parent）若上一層在這一輪開頭沒有別的牆段，
+    // 就不在清單裡、這輪不會被接回 → 靠端門先刪時牆少一截。改成每一輪優先接回「沒有任何子層指著它」的最內層，重跑到全部接回為止。
+    for (let round = 0; round < 200; round++) {
+      const ids = {}, inPar = {};
+      lines().forEach(l => {
+        if (!l.cutBy) return;
+        const k = l.cutBy + SEP + origSig(l.cutOrig);
+        ids[k] = Math.max(ids[k] || 0, l.cutSeq || 0);
+        let o = l.cutOrig;
+        while (o && o.parent) { if (o.parent.cutBy) inPar[o.parent.cutBy + SEP + origSig(o.parent.cutOrig)] = 1; o = o.parent.cutOrig; }
+      });
+      const ks = Object.keys(ids); if (!ks.length) return;
+      let leaf = ks.filter(k => !inPar[k]);
+      if (!leaf.length) leaf = [ks.sort((x, y) => ids[y] - ids[x])[0]];
+      else leaf.sort((x, y) => ids[y] - ids[x]);
+      leaf.forEach(k => { const i = k.indexOf(SEP); restoreGroup(k.slice(0, i), k.slice(i + 1)); });   // 子層先接回去，再接父層
+    }
+  }
+  function doorFrame(d) {                    // 由門窗本身的變換矩陣算出中心、開口半寬向量、法向半高向量（旋轉、flipX、flipY、負縮放皆一致）
+    if (d && typeof d.calcTransformMatrix === 'function' && d.width && d.height) {
+      const m = d.calcTransformMatrix();
+      const c = fabric.util.transformPoint({ x: 0, y: 0 }, m);
+      const px = fabric.util.transformPoint({ x: d.width / 2, y: 0 }, m);
+      const py = fabric.util.transformPoint({ x: 0, y: d.height / 2 }, m);
+      return { c, vx: { x: px.x - c.x, y: px.y - c.y }, vy: { x: py.x - c.x, y: py.y - c.y }, px, py };
+    }
+    const c = d.getCenterPoint(), a = (d.angle || 0) * Math.PI / 180;
+    const hw = Math.abs(d.getScaledWidth()) / 2, hh = Math.abs(d.getScaledHeight()) / 2;
+    const vx = { x: Math.cos(a) * hw, y: Math.sin(a) * hw }, vy = { x: -Math.sin(a) * hh, y: Math.cos(a) * hh };
+    return { c, vx, vy, px: { x: c.x + vx.x, y: c.y + vx.y }, py: { x: c.x + vy.x, y: c.y + vy.y } };
   }
   function cutDoor(d) {
-    const c = d.getCenterPoint(), a = (d.angle || 0) * Math.PI / 180;
-    const ex = { x: Math.cos(a), y: Math.sin(a) }, ey = { x: -Math.sin(a), y: Math.cos(a) };
-    const hw = d.getScaledWidth() / 2;
+    const f = doorFrame(d), c = f.c, hw = Math.hypot(f.vx.x, f.vx.y);
+    if (hw < 5) return false;
+    const ex = { x: f.vx.x / hw, y: f.vx.y / hw };
     let best = null;
     const isDoor = keyOfObj(d) === 'door';
     // 推門：開口邊在群組最靠牆那一側的邊中點；其他（拉門、窗）：中心
-    const hh = d.getScaledHeight() / 2;
-    const probes = isDoor ? [{ x: c.x + ey.x * hh, y: c.y + ey.y * hh }, { x: c.x - ey.x * hh, y: c.y - ey.y * hh }] : [c];
+    const probes = isDoor ? [{ x: c.x + f.vy.x, y: c.y + f.vy.y }, { x: c.x - f.vy.x, y: c.y - f.vy.y }] : [c];
     lines().forEach(l => {
       if (l.strokeDashArray && l.strokeDashArray.length) return;
       const e = G.absEnds(l), dx = e.p2.x - e.p1.x, dy = e.p2.y - e.p1.y, L = Math.hypot(dx, dy); if (L < 12) return;
@@ -7091,26 +7438,113 @@ window.__setShowAreas = function (v) {
     return true;
   }
   function sig() {
-    return doors().map(d => { const c = d.getCenterPoint(); return [d.doorId || '', Math.round(c.x * 2), Math.round(c.y * 2), Math.round((d.angle || 0) * 10), Math.round(d.getScaledWidth()), cutOn(d) ? 1 : 0].join(','); }).join('|') +
-      '#' + lines().filter(l => l.cutBy).length + '/' + lines().length;          // 牆的數量變了（例如新畫一道牆穿過門）也要重新檢查
+    const dSig = doors().map(d => { const f = doorFrame(d); return [d.doorId || '', Math.round(f.c.x * 2), Math.round(f.c.y * 2), Math.round(f.px.x * 2), Math.round(f.px.y * 2), Math.round(f.py.x * 2), Math.round(f.py.y * 2), cutOn(d) ? 1 : 0].join(','); }).join('|');
+    const lSig = lines().map(l => { const e = G.absEnds(l); return [Math.round(e.p1.x * 2), Math.round(e.p1.y * 2), Math.round(e.p2.x * 2), Math.round(e.p2.y * 2), l.cutBy || '', Array.isArray(l.cutAt) ? 1 : 0].join(','); }).join(';');
+    return dSig + '#' + lSig;                // 門窗或牆線有任何移動／旋轉／鏡像／伸縮／讀入舊檔，都觸發同步
+  }
+  const inSel = () => lines().some(l => l.group) || doors().some(d => d.group);
+  // 牆段／門窗所在的選取框就是目前作用中的多選（貼上時物件逐一加入、選取框還沒設成作用中的那幾下不算：那時拆編號會把同一道牆的兩段拆散）
+  function selSettled() {
+    const a = canvas.getActiveObject();
+    if (!a || a.type !== 'activeSelection') return false;
+    return lines().every(l => !l.group || l.group === a) && doors().every(d => !d.group || d.group === a);
+  }
+  function movedCut() {
+    return lines().some(l => {
+      if (!l.cutBy || !Array.isArray(l.cutAt) || l.cutAt.length !== 4) return false;
+      const e = G.absEnds(l);
+      return Math.hypot(e.p1.x - l.cutAt[0], e.p1.y - l.cutAt[1]) >= 0.5 || Math.hypot(e.p2.x - l.cutAt[2], e.p2.y - l.cutAt[3]) >= 0.5;
+    });
   }
   function sync() {
     if (typeof suppressHist !== 'undefined' && suppressHist) return;
     const ds = doors();
-    ds.forEach(d => { if (!d.doorId) d.doorId = uid(); });
-    const sg = sig(); if (sg === lastSig) return;
+    // 2026-11-16 修：複製／貼上的門會帶著同一個 doorId → 兩道不同的牆被標成「同一次切開」，
+    // 下次接回時兩道牆被合成一條（取最遠兩點）→ 房間中間冒出一條斜線。所以門的編號一律不准重複。
+    const seenD = {};
+    ds.forEach(d => { if (!d.doorId || seenD[d.doorId]) d.doorId = uid(); seenD[d.doorId] = 1; });
+    // 2026-11-16 修：多選（例如整間貼上、整間拖曳）還沒放開時，牆段還掛在選取框裡，這時切牆會留下重疊的整道牆。
+    // 先不切，等選取放開再補做一次。
+    // 2026-12-02 安緹第三輪（寇德斯第二輪退件）：但選取中這時也會存一筆復原點，那一筆的切牆資料要跟牆對得上。
+    // 選取框已經是作用中的多選時，先只改資料、不增刪牆段：舊檔防呆、原牆位置用同一個變換換算、拆開重複編號、記下目前位置。
+    if (inSel()) {
+      pendingSel = true;
+      if (selSettled()) {
+        const prevSup = suppressHist; suppressHist = true;
+        try { dropStaleLegacy(); rebaseMoved(); splitShared(); stampAll(); } finally { suppressHist = prevSup; }
+      }
+      return;
+    }
+    pendingSel = false;
+    const sg = sig(); if (sg === lastSig) { liftOpenings(); return; }
     const prevSup = suppressHist; suppressHist = true;
     try {
+      dropStaleLegacy();   // 舊檔（沒有 cutAt）：原牆對不上的牆段保留原樣，不自動接到遠處
+      rebaseMoved();       // 被拖走／貼上／旋轉／鏡像的牆段：原牆位置用同一個變換跟著換算
+      splitShared();       // 同編號但不同原牆（複製出來的、或修正前留下的）：拆開
       lines().forEach(l => { if (l.cutSeq) SEQ = Math.max(SEQ, l.cutSeq); });
       restoreAll();
       ds.filter(cutOn).forEach(cutDoor);
+      splitShared();       // 接回時沿用上一層編號的牆段，也再確認一次不重複
+      stampAll();          // 記下這次的位置，下次才知道有沒有被搬動
+      liftOpenings();      // 門窗一律在牆的上面
       canvas.renderAll();
     } finally { suppressHist = prevSup; }
     lastSig = sig();
   }
   const baseSave = window.saveHistory;
-  window.saveHistory = function () { try { sync(); } catch (e) { console.warn('[door-cut]', e); } return baseSave.apply(this, arguments); };
-  window.__geju11 = { sync, cutOn, restoreAll };
+  const histTop = () => (typeof histMgr !== 'undefined' && histMgr && histMgr.undoStack.length) ? histMgr.undoStack[histMgr.undoStack.length - 1] : null;
+  // 2026-12-02 安緹第三輪（寇德斯第二輪退件）：拖曳多選、放開滑鼠時（object:modified）已存一筆，點空白解除選取、補切牆後又存一筆，
+  // 中間那筆的牆在新位置、cutOrig 卻還指著原房 → 按一次 Ctrl+Z 畫面沒移回去，切牆資料卻先退回原房。
+  // 改成：選取中存的那筆先把切牆資料對齊（見 sync）；放開後補切的那一筆「取代」它，同一次拖曳只留一個復原點。
+  // 只在中間沒有別的存檔、沒有復原／重做過（最上面仍是同一筆、沒有可重做的）時才取代。
+  window.saveHistory = function () {
+    const live = !(typeof suppressHist !== 'undefined' && suppressHist);
+    const finishing = live && finishingSel; if (live) finishingSel = false;
+    try { sync(); } catch (e) { console.warn('[door-cut]', e); }
+    if (!live) return baseSave.apply(this, arguments);
+    if (finishing && !pendingSel && selEntry && selEntry === histTop() && !histMgr.redoStack.length) {
+      const old = histMgr.undoStack.pop(); histMgr.totalBytes -= (old && old.bytes) || 0;
+    }
+    selEntry = null;
+    const r = baseSave.apply(this, arguments);
+    if (pendingSel) selEntry = histTop();
+    return r;
+  };
+  // 復原／重做／跳步：換掉整個畫布，選取中的狀態全部作廢
+  if (typeof window.loadState === 'function') {
+    const baseLoad = window.loadState;
+    window.loadState = function () { selEntry = null; pendingSel = false; finishingSel = false; return baseLoad.apply(this, arguments); };
+  }
+  // 多選放開後：如果剛才因為選取中而沒切，或選取期間搬動／旋轉／鏡像過切牆段，現在補做（取代選取中存的那一筆，見上）
+  // 第三輪：復原／重做清畫布時（suppressHist 為真）也會觸發 selection:cleared，那不是使用者放開選取，不補存——否則會多一筆並清掉重做
+  const afterSel = () => {
+    if (typeof suppressHist !== 'undefined' && suppressHist) return;
+    if (!pendingSel && !movedCut()) return;
+    setTimeout(() => {
+      if (typeof suppressHist !== 'undefined' && suppressHist) return;
+      if ((pendingSel || movedCut()) && !inSel()) { finishingSel = true; try { window.saveHistory(); } finally { finishingSel = false; } }
+    }, 0);
+  };
+  window.__geju11 = { sync, cutOn, restoreAll, cutKey, parentKey, doorGaps, remapCut };
+  // 2026-11-16 安緹修（工作單 1）：這段在頁面載入時就執行，但 canvas 要到 window load 才建立
+  // → 原本直接 canvas.on 會丟 TypeError，三個監聽器沒掛上、__geju11 也沒註冊。改成畫布建立後才掛，只掛一次。
+  let selHooked = false;
+  function hookSel() {
+    if (selHooked) return true;
+    if (typeof canvas === 'undefined' || !canvas || typeof canvas.on !== 'function') return false;
+    canvas.on('selection:cleared', afterSel);
+    canvas.on('selection:updated', afterSel);
+    canvas.on('selection:created', afterSel);
+    canvas.on('object:added', () => { if (typeof suppressHist !== 'undefined' && suppressHist) lastSig = null; });
+    selHooked = true;
+    return true;
+  }
+  if (!hookSel()) {
+    let tries = 0;
+    const retry = () => { if (!hookSel() && ++tries < 200) setTimeout(retry, 50); };   // 建立畫布的 load 監聽器登記得比較早、會先跑；萬一還沒好就稍後再試
+    window.addEventListener('load', retry);
+  }
 })();
 
 </script>
@@ -7360,12 +7794,9 @@ window.__setShowAreas = function (v) {
         }
       }
     });
-    // 門楣：被門切開的缺口上方補一段牆（看得出是門洞，不是牆斷掉）
-    const groups = {}; lines.forEach(l => { if (l.cutBy) (groups[l.cutBy] = groups[l.cutBy] || []).push(l); });
-    Object.keys(groups).forEach(id => {
-      const g = groups[id]; let p = null, q = null;
-      if (g.length === 2) { const A = G.absEnds(g[0]), B = G.absEnds(g[1]); let best = 1e9; [A.p1, A.p2].forEach(a => [B.p1, B.p2].forEach(b => { const d = Math.hypot(a.x - b.x, a.y - b.y); if (d < best) { best = d; p = a; q = b; } })); }
-      else if (g.length === 1 && g[0].cutOrig && g[0].cutOrig.pA) { const E = G.absEnds(g[0]), o = g[0].cutOrig, dd = (a, b) => Math.hypot(a.x - b.x, a.y - b.y); q = Math.min(dd(o.pA, E.p1), dd(o.pA, E.p2)) > Math.min(dd(o.pB, E.p1), dd(o.pB, E.p2)) ? o.pA : o.pB; p = dd(E.p1, q) < dd(E.p2, q) ? E.p1 : E.p2; }
+    // 門楣：被門切開的缺口上方補一段牆（與接回用同一套「同編號＋同原牆」分組，含靠牆端與同牆多門）
+    const G11 = window.__geju11, lintelGaps = (G11 && G11.doorGaps) ? G11.doorGaps(lines) : [];
+    lintelGaps.forEach(([p, q]) => {
       if (!p || !q) return; const a = toM(p), b = toM(q); if (Math.hypot(a.x - b.x, a.y - b.y) < 0.2) return;
       pieces.push({ parts: [{ q: quadOf(a, b, half), z0: Math.min(2.1, opt.h - 0.2), z1: opt.h, mat: 'wall' }], c: lerp(a, b, 0.5), wall: true, lintel: true });
     });
@@ -8432,7 +8863,8 @@ window.__LUCIDE = {"crop": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"
           const e = G.absEnds(o);
           o.set({ originX: 'center', originY: 'center', angle: 0, scaleX: 1, scaleY: 1, flipX: false, flipY: false });
           o.set({ x1: e.p1.x, y1: Y(e.p1.y), x2: e.p2.x, y2: Y(e.p2.y) }); o.setCoords();
-          if (o.cutOrig && o.cutOrig.pA) { o.cutOrig.pA = { x: o.cutOrig.pA.x, y: Y(o.cutOrig.pA.y) }; o.cutOrig.pB = { x: o.cutOrig.pB.x, y: Y(o.cutOrig.pB.y) }; }
+          if (window.__geju11 && window.__geju11.remapCut) window.__geju11.remapCut(o, p => ({ x: p.x, y: Y(p.y) }));
+          else if (o.cutOrig && o.cutOrig.pA) o.cutOrig = Object.assign({}, o.cutOrig, { pA: { x: o.cutOrig.pA.x, y: Y(o.cutOrig.pA.y) }, pB: { x: o.cutOrig.pB.x, y: Y(o.cutOrig.pB.y) } });
         } else if (o.name === '__room__') {
           o.roomSeedY = Y(o.roomSeedY);                                   // 房間形狀稍後依牆重算
         } else if (o.name === '尺寸線' && o.dimA) {
@@ -8563,10 +8995,12 @@ window.__LUCIDE = {"crop": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"
       const a = ls[i].e, b = ls[j].e;
       if (dseg(a.p1, b) <= tol || dseg(a.p2, b) <= tol || dseg(b.p1, a) <= tol || dseg(b.p2, a) <= tol) par[find(i)] = find(j);
     }
-    const byCut = {};                                           // 同一道牆被門洞切成幾段：算同一群（否則門洞之間的短牆會被排除）
-    ls.forEach((x, i) => { const id = x.o.cutBy; if (id) (byCut[id] = byCut[id] || []).push(i); });
-    Object.keys(byCut).forEach(id => { const a = byCut[id]; for (let k = 1; k < a.length; k++) par[find(a[k])] = find(a[0]); });
-    ls.forEach((x, i) => { const pr = x.o.cutOrig && x.o.cutOrig.parent; if (pr && byCut[pr.cutBy]) par[find(i)] = find(byCut[pr.cutBy][0]); });
+    const byCut = {}, G11 = window.__geju11;                    // 同一道牆被門洞切成幾段：與接回用同一套「同編號＋同原牆」分組（含多層 parent）
+    const ck = o => (G11 && G11.cutKey) ? G11.cutKey(o) : (o.cutBy || '');
+    const pk = p => (G11 && G11.parentKey) ? G11.parentKey(p) : (p && p.cutBy || '');
+    ls.forEach((x, i) => { const k = ck(x.o); if (k) (byCut[k] = byCut[k] || []).push(i); });
+    ls.forEach((x, i) => { let o = x.o.cutOrig; while (o && o.parent) { const k = pk(o.parent); if (k) (byCut[k] = byCut[k] || []).push(i); o = o.parent.cutOrig; } });
+    Object.keys(byCut).forEach(k => { const a = byCut[k]; for (let j = 1; j < a.length; j++) par[find(a[j])] = find(a[0]); });
     const sum = new Map(); ls.forEach((x, i) => { const r = find(i); sum.set(r, (sum.get(r) || 0) + Math.hypot(x.e.p2.x - x.e.p1.x, x.e.p2.y - x.e.p1.y)); });
     let best = -1, bl = -1; sum.forEach((v, r) => { if (v > bl) { bl = v; best = r; } });
     return ls.filter((x, i) => find(i) === best);
@@ -8592,8 +9026,9 @@ window.__LUCIDE = {"crop": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"
       門洞：被門切開的牆，缺口用原牆「虛擬補連」。取樣離牆只有半個牆厚＋2 單位（不會跨過窄房間）。 */
   let faceCache = { sig: null, polys: null };
   function innerFaces(ml) {
-    const segs = ml.map(x => [x.e.p1.x, x.e.p1.y, x.e.p2.x, x.e.p2.y]);
-    ml.forEach(x => { let c = x.o.cutOrig; while (c) { if (c.pA && c.pB) segs.push([c.pA.x, c.pA.y, c.pB.x, c.pB.y]); c = c.parent && c.parent.cutOrig; } });
+    const segs = ml.map(x => [x.e.p1.x, x.e.p1.y, x.e.p2.x, x.e.p2.y]), G11 = window.__geju11;
+    if (G11 && G11.doorGaps) G11.doorGaps(ml.map(x => x.o)).forEach(g => segs.push([g[0].x, g[0].y, g[1].x, g[1].y]));
+    else ml.forEach(x => { let c = x.o.cutOrig; while (c) { if (c.pA && c.pB) segs.push([c.pA.x, c.pA.y, c.pB.x, c.pB.y]); c = c.parent && c.parent.cutOrig; } });
     const sig = segs.map(g => g.map(v => Math.round(v * 1000)).join(',')).join('|') + '#' + (G.pxPerM || 0);        // 精確座標＋精確比例：封口門檻附近的 0.2 單位變動也會讓快取失效
     if (faceCache.sig === sig) return faceCache.polys;
     let polys = null;
@@ -8751,7 +9186,8 @@ window.__LUCIDE = {"crop": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"
           const e = G.absEnds(o), a = M(e.p1), b = M(e.p2);
           o.set({ originX: 'center', originY: 'center', angle: 0, scaleX: 1, scaleY: 1, flipX: false, flipY: false });
           o.set({ x1: a.x, y1: a.y, x2: b.x, y2: b.y }); o.setCoords();
-          if (o.cutOrig && o.cutOrig.pA) { o.cutOrig.pA = M(o.cutOrig.pA); o.cutOrig.pB = M(o.cutOrig.pB); }
+          if (window.__geju11 && window.__geju11.remapCut) window.__geju11.remapCut(o, M);
+          else if (o.cutOrig && o.cutOrig.pA) o.cutOrig = Object.assign({}, o.cutOrig, { pA: M(o.cutOrig.pA), pB: M(o.cutOrig.pB) });
         } else if (o.name === '__room__') { const s = M({ x: o.roomSeedX, y: o.roomSeedY }); o.roomSeedX = s.x; o.roomSeedY = s.y; }
         else if (o.name === '尺寸線' && o.dimA) dims.push(o);
         else { const c = o.getCenterPoint(), n = M(c); o.setPositionByOrigin(new fabric.Point(n.x, n.y), 'center', 'center'); o.setCoords(); }
